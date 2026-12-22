@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import os
 
-import e0core.online.pretrain_ablation_fm as recipe
+import dataset
 import torch
-import tr_vla_data as mod
+from e0core.training import trainer
 
 SONIC_SUP = 64
 GRIP_SUP = 14
 SUP_DIM = SONIC_SUP + GRIP_SUP
-PROPRIO_LIVE = mod.PROPRIO_LIVE_DIM
-if mod.ACTION_SUP_DIM != SUP_DIM or PROPRIO_LIVE != 46:
+PROPRIO_LIVE = dataset.PROPRIO_LIVE_DIM
+if dataset.ACTION_SUP_DIM != SUP_DIM or PROPRIO_LIVE != 46:
     raise ValueError("HUMANO requires 78 action channels and 46 state channels")
 
 # Keep the sums on device until the main process writes a log record.
@@ -60,16 +60,16 @@ def configure_recipe():
     _PART_COUNT = 0
     _ACTION_STD = _STD2 = None
     _GRIP_W = float(os.environ.get("HERON_E0_GRIPPER_LOSS_WEIGHT", _DEFAULT_GRIP_W))
-    recipe.ROOT_DEFAULT = mod.ROOT_DEFAULT
-    recipe.HORIZON = mod.HORIZON
-    recipe.QPOS_DIM = PROPRIO_LIVE
-    recipe.SONIC_DIM = SUP_DIM
-    recipe.MIXES = (mod.MIX,)
-    recipe.FUTURE_GOAL_SLOTS = mod.FUTURE_GOAL_SLOTS
-    recipe.FUTURE_GOAL_DIM = mod.FUTURE_GOAL_DIM
-    recipe.load_index = mod.load_index
-    recipe.AblationWindows = mod.TrVlaWindows
-    recipe.collate_ablation = mod.collate_ablation
+    trainer.ROOT_DEFAULT = dataset.ROOT_DEFAULT
+    trainer.HORIZON = dataset.HORIZON
+    trainer.QPOS_DIM = PROPRIO_LIVE
+    trainer.SONIC_DIM = SUP_DIM
+    trainer.MIXES = (dataset.MIX,)
+    trainer.FUTURE_GOAL_SLOTS = dataset.FUTURE_GOAL_SLOTS
+    trainer.FUTURE_GOAL_DIM = dataset.FUTURE_GOAL_DIM
+    trainer.load_index = dataset.load_index
+    trainer.ActionWindows = dataset.HumanoWindows
+    trainer.collate_windows = dataset.collate_windows
 
     def _pad(x: torch.Tensor, width: int, padded: int) -> torch.Tensor:
         if x.shape[-1] == padded:
@@ -80,10 +80,10 @@ def configure_recipe():
         out[..., :width] = x
         return out
 
-    def _pad_action(z: torch.Tensor, action_dim: int = recipe.ACTION_DIM) -> torch.Tensor:
+    def _pad_action(z: torch.Tensor, action_dim: int = trainer.ACTION_DIM) -> torch.Tensor:
         return _pad(z, SUP_DIM, action_dim)
 
-    def _pad_body_state(qpos: torch.Tensor, dim: int = recipe.BODY_STATE_DIM) -> torch.Tensor:
+    def _pad_body_state(qpos: torch.Tensor, dim: int = trainer.BODY_STATE_DIM) -> torch.Tensor:
         return _pad(qpos, PROPRIO_LIVE, dim)
 
     def _norm_tensors(index, device: torch.device) -> dict[str, torch.Tensor]:
@@ -92,7 +92,7 @@ def configure_recipe():
         def _t(arr) -> torch.Tensor:
             return torch.as_tensor(arr, device=device, dtype=torch.float32)
 
-        body_dim = int(recipe.BODY_STATE_DIM)
+        body_dim = int(trainer.BODY_STATE_DIM)
         q_mean = torch.zeros(body_dim, device=device, dtype=torch.float32)
         q_std = torch.ones(body_dim, device=device, dtype=torch.float32)
         src_mean = _t(index.qpos_mean).reshape(-1)
@@ -150,9 +150,9 @@ def configure_recipe():
         # Body 64 = z-score(body29|hands14|gravity3) + reserved zeros. Action: 78-d joint z-score.
         if int(sonic.shape[-1]) != SUP_DIM:
             raise ValueError(f"FT action width want {SUP_DIM}, got {sonic.shape[-1]}")
-        if int(qpos.shape[-1]) != int(recipe.BODY_STATE_DIM):
+        if int(qpos.shape[-1]) != int(trainer.BODY_STATE_DIM):
             raise ValueError(
-                f"FT body-state width want {recipe.BODY_STATE_DIM}, got {qpos.shape[-1]}"
+                f"FT body-state width want {trainer.BODY_STATE_DIM}, got {qpos.shape[-1]}"
             )
         q = (qpos - stats["qpos_mean"]) / stats["qpos_std"]
         z = (sonic - stats["sonic_mean"]) / stats["sonic_std"]
@@ -164,13 +164,13 @@ def configure_recipe():
         per = err.reshape(int(r_rep), int(batch_size), -1).mean(dim=(0, 2))
         return per.detach().cpu().tolist()
 
-    recipe._pad_action = _pad_action
-    recipe._pad_body_state = _pad_body_state
-    recipe._norm_tensors = _norm_tensors
-    recipe._supervised_mse = _supervised_mse
-    recipe._normalize = _normalize
-    recipe._batch_per_sample_mse = _batch_per_sample_mse
-    return recipe
+    trainer._pad_action = _pad_action
+    trainer._pad_body_state = _pad_body_state
+    trainer._norm_tensors = _norm_tensors
+    trainer._supervised_mse = _supervised_mse
+    trainer._normalize = _normalize
+    trainer._batch_per_sample_mse = _batch_per_sample_mse
+    return trainer
 
 
 def main() -> None:
@@ -182,14 +182,14 @@ def main() -> None:
     os.environ.setdefault("HERON_E0_GRIPPER_LOSS_WEIGHT", _DEFAULT_GRIP_W)
     configure_recipe()
     print(
-        f"[tr_vla_ft] gripper_loss_weight={_GRIP_W} "
+        f"[finetune] gripper_loss_weight={_GRIP_W} "
         f"(normalized backward; denorm sonic/hand MSE logged for plots)",
         flush=True,
     )
-    args = recipe._parse_args()
-    if args.vlm_path != str(mod.VLM_MODEL):
-        print(f"vlm_path={args.vlm_path} (default package expects {mod.VLM_MODEL})", flush=True)
-    recipe.train(args, extra_metrics=_loss_metrics)
+    args = trainer._parse_args()
+    if args.vlm_path != str(dataset.VLM_MODEL):
+        print(f"vlm_path={args.vlm_path} (default package expects {dataset.VLM_MODEL})", flush=True)
+    trainer.train(args, extra_metrics=_loss_metrics)
 
 
 if __name__ == "__main__":

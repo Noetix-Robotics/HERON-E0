@@ -1,4 +1,4 @@
-"""Action student for live or cached vision-language features."""
+"""Action policy for live or cached vision-language features."""
 
 from __future__ import annotations
 
@@ -18,16 +18,16 @@ from e0core.online.exec_time import (
     ADALN_MODE_OFFSET_ONLY,
     ADALN_MODE_OFFSET_VLM_AGE,
 )
-from e0core.online.fm_action79 import (
-    FM_ACTION79_DIM,
-    FM_ACTION_ZH_DIM,
-    fm_action79_enabled,
-)
 from e0core.online.root_goals import (
     ENABLE_ROOT_GOAL_COND,
     GOAL_DROPOUT_PROB,
     NUM_ROOT_GOALS,
     apply_goal_dropout,
+)
+from e0core.schema.action_layout import (
+    ACTION_WITH_DONE_DIM,
+    FM_ACTION_ZH_DIM,
+    dense_actions_enabled,
 )
 from e0core.schema.unified_action_schema import (
     D_UNIFIED,
@@ -63,14 +63,11 @@ _HERON_E0_ACT_DIT = {
     "num_action_queries": 1,
 }
 
-# Backward-compat alias (tests / old imports).
-_DISTILL_ACT_DIT = _HERON_E0_ACT_DIT
-
 _DEFAULT_PROMPT = "控制 G1 人形机器人跟随人类动作。"
 _PREFIX_WINDOW = DEFAULT_HISTORY_LEN  # 10 = full Isaac HIST / Sonic decoder proprio
 
 
-def resolve_student_cross_attn_mode(*, use_vlm: bool = False) -> str:
+def resolve_cross_attn_mode(*, use_vlm: bool = False) -> str:
     """Default ``interleave_vlm``. Override ``HERON_E0_ACTION_CROSS_ATTN_MODE``.
 
     ``use_vlm`` kept for call-site compat; does not change the default.
@@ -102,23 +99,23 @@ def _resolve_vlm_path(vlm_model_path: str | None) -> str:
     return OFFICIAL_QWEN3VL_INSTRUCT
 
 
-def student_act_state_dict(student: nn.Module) -> dict[str, torch.Tensor]:
+def action_head_state_dict(policy: nn.Module) -> dict[str, torch.Tensor]:
     """Checkpoint without frozen VLM weights (ACT only).
 
     HeronE0 aliases the same tower as ``vlm_tower`` and ``video_tower`` — drop both.
-    LoRA adapters are saved separately via ``student_vlm_lora_payload``.
+    LoRA adapters are saved separately via ``vlm_lora_payload``.
     """
     skip = ("e0core.vlm_tower.", "e0core.video_tower.")
     return {
         k: v.detach().cpu()
-        for k, v in student.state_dict().items()
+        for k, v in policy.state_dict().items()
         if not k.startswith(skip)
     }
 
 
-def student_vlm_lora_payload(student: nn.Module) -> dict[str, Any]:
-    """PEFT adapter tensors + config for ChunkStudent ckpt (no full tower)."""
-    raw = student.module if hasattr(student, "module") else student
+def vlm_lora_payload(policy: nn.Module) -> dict[str, Any]:
+    """PEFT adapter tensors + config for policy ckpt (no full tower)."""
+    raw = policy.module if hasattr(policy, "module") else policy
     tower = getattr(getattr(raw, "e0core", None), "vlm_tower", None)
     if tower is None or not bool(getattr(tower, "lora_enabled", False)):
         return {}
@@ -128,15 +125,15 @@ def student_vlm_lora_payload(student: nn.Module) -> dict[str, Any]:
     }
 
 
-def _load_student_vlm_lora_if_any(student: nn.Module, payload: dict) -> None:
+def _load_vlm_lora_if_any(policy: nn.Module, payload: dict) -> None:
     """Restore PEFT adapters when ckpt carries ``vlm_lora``."""
     lora_sd = payload.get("vlm_lora")
     if not isinstance(lora_sd, dict) or not lora_sd:
         return
-    raw = student.module if hasattr(student, "module") else student
+    raw = policy.module if hasattr(policy, "module") else policy
     tower = getattr(getattr(raw, "e0core", None), "vlm_tower", None)
     if tower is None or not hasattr(tower, "apply_vlm_lora"):
-        raise RuntimeError("ckpt has vlm_lora but student has no Qwen3VLTower")
+        raise RuntimeError("ckpt has vlm_lora but policy has no Qwen3VLTower")
     cfg = payload.get("vlm_lora_config") or {}
     if not bool(getattr(tower, "lora_enabled", False)):
         tower.apply_vlm_lora(
@@ -147,13 +144,13 @@ def _load_student_vlm_lora_if_any(student: nn.Module, payload: dict) -> None:
     tower.load_vlm_lora_state_dict(lora_sd)
 
 
-def student_optim_ckpt_path(weights_path: str | Path) -> Path:
-    """Sidecar for AdamW: ``e0core_student_last.pt`` → ``e0core_student_last_optim.pt``."""
+def optimizer_checkpoint_path(weights_path: str | Path) -> Path:
+    """Sidecar for AdamW: ``policy_last.pt`` → ``policy_last_optim.pt``."""
     p = Path(weights_path)
     return p.with_name(f"{p.stem}_optim{p.suffix}")
 
 
-def save_student_weights_and_optim(
+def save_policy_and_optimizer(
     weights_path: str | Path,
     payload: dict,
     *,
@@ -161,8 +158,8 @@ def save_student_weights_and_optim(
 ) -> tuple[Path, Path | None]:
     """Write infer weights and optional optimizer sidecar (no combined blob).
 
-    ``e0core_student_last.pt`` — student + meta (remote infer / download).
-    ``e0core_student_last_optim.pt`` — optimizer only (resume train).
+    ``policy_last.pt`` — policy + meta (remote infer / download).
+    ``policy_last_optim.pt`` — optimizer only (resume train).
     """
     import torch
 
@@ -175,7 +172,7 @@ def save_student_weights_and_optim(
     torch.save(weights, weights_path)
     optim_path: Path | None = None
     if opt_sd is not None:
-        optim_path = student_optim_ckpt_path(weights_path)
+        optim_path = optimizer_checkpoint_path(weights_path)
         torch.save(
             {
                 "optimizer": opt_sd,
@@ -198,7 +195,7 @@ def load_optimizer_state_from_ckpt(
 
     if isinstance(payload.get("optimizer"), dict):
         return payload["optimizer"]
-    optim_path = student_optim_ckpt_path(weights_path)
+    optim_path = optimizer_checkpoint_path(weights_path)
     if not optim_path.is_file():
         return None
     blob = torch.load(optim_path, map_location=map_location, weights_only=True)
@@ -210,7 +207,7 @@ def load_optimizer_state_from_ckpt(
 
 
 def _find_action_query_tensor(state_dict: dict) -> tuple[str, torch.Tensor]:
-    """Return (key, tensor) for learnable action_query in a student/ACT state dict."""
+    """Return (key, tensor) for learnable action_query in a policy/ACT state dict."""
     candidates = [
         k
         for k in state_dict
@@ -223,7 +220,7 @@ def _find_action_query_tensor(state_dict: dict) -> tuple[str, torch.Tensor]:
     if not ranked:
         raise RuntimeError(
             "ckpt missing action_query Parameter "
-            "(expected sa_prefix student with use_learnable_action_query=True)"
+            "(expected sa_prefix policy with use_learnable_action_query=True)"
         )
     key = ranked[0]
     t = state_dict[key]
@@ -288,9 +285,9 @@ def split_action_expert_heads(sd: dict) -> dict[int, dict[str, torch.Tensor]] | 
     return heads
 
 
-def activate_skill_action_head(student: nn.Module, index: int) -> int:
+def activate_skill_action_head(policy: nn.Module, index: int) -> int:
     """Copy one per-skill action expert into the live ``action_expert``."""
-    raw = student.module if hasattr(student, "module") else student
+    raw = policy.module if hasattr(policy, "module") else policy
     heads = getattr(raw, "_e0core_skill_head_sds", None)
     if not isinstance(heads, dict) or not heads:
         return -1
@@ -313,15 +310,15 @@ def activate_skill_action_head(student: nn.Module, index: int) -> int:
     return idx
 
 
-def load_student_act_state_dict(
-    student: nn.Module,
+def load_action_head_state_dict(
+    policy: nn.Module,
     payload: dict,
     *,
     expected_horizon: int | None = None,
 ) -> None:
     """Check the action layout before loading an ACT checkpoint."""
     sd = payload["student"] if "student" in payload else payload
-    raw = student.module if hasattr(student, "module") else student
+    raw = policy.module if hasattr(policy, "module") else policy
     heads = split_action_expert_heads(sd) if isinstance(sd, dict) else None
     if heads is not None:
         active = 0
@@ -380,26 +377,26 @@ def load_student_act_state_dict(
     if "student" in payload:
         if payload.get("horizon") is None:
             raise RuntimeError(
-                "ckpt missing 'horizon' (sa_prefix student requires explicit "
+                "ckpt missing 'horizon' (sa_prefix policy requires explicit "
                 "horizon in checkpoint meta)"
             )
         ckpt_h = int(payload["horizon"])
         if ckpt_h != h:
             raise RuntimeError(
-                f"ckpt horizon={ckpt_h} != runtime/student horizon={h} "
+                f"ckpt horizon={ckpt_h} != runtime/policy horizon={h} "
                 f"(pass matching --horizon / action_horizon)"
             )
     elif "horizon" in payload and payload["horizon"] is not None:
         ckpt_h = int(payload["horizon"])
         if ckpt_h != h:
             raise RuntimeError(
-                f"ckpt horizon={ckpt_h} != runtime/student horizon={h}"
+                f"ckpt horizon={ckpt_h} != runtime/policy horizon={h}"
             )
 
     ckpt_hist = _ckpt_history_len()
     if ckpt_hist is not None and ckpt_hist != hist_len:
         raise RuntimeError(
-            f"ckpt history_len={ckpt_hist} != runtime/student history_len={hist_len} "
+            f"ckpt history_len={ckpt_hist} != runtime/policy history_len={hist_len} "
             f"(sa_prefix_k{hist_len}; retrain — k8+zero ckpts are incompatible)"
         )
 
@@ -431,7 +428,7 @@ def load_student_act_state_dict(
                 f"FM ckpt missing keys {bad[:8]} "
                 f"(unexpected={incompatible.unexpected_keys[:4]})"
             )
-        _load_student_vlm_lora_if_any(raw, payload)
+        _load_vlm_lora_if_any(raw, payload)
         return
 
     key, aq_ckpt = _find_action_query_tensor(sd)
@@ -442,10 +439,10 @@ def load_student_act_state_dict(
         )
     aq_live = raw.e0core.action_expert.action_query
     if aq_live is None:
-        raise RuntimeError("student missing action_query (build with use_learnable_action_query)")
+        raise RuntimeError("policy missing action_query (build with use_learnable_action_query)")
     if int(aq_live.shape[0]) != h or int(aq_live.shape[1]) != int(aq_ckpt.shape[1]):
         raise RuntimeError(
-            f"student action_query shape={tuple(aq_live.shape)} "
+            f"policy action_query shape={tuple(aq_live.shape)} "
             f"!= ckpt {key} shape={tuple(aq_ckpt.shape)} (horizon={h})"
         )
 
@@ -467,7 +464,7 @@ def load_student_act_state_dict(
             f"{int(raw.e0core.action_expert.action_query.shape[0])} != horizon={h}; "
             f"missing={incompatible.missing_keys[:8]}"
         )
-    _load_student_vlm_lora_if_any(raw, payload)
+    _load_vlm_lora_if_any(raw, payload)
 
 
 def _apply_action_recur_env(cfg: dict) -> None:
@@ -513,7 +510,7 @@ def resolve_action_head(explicit: str | None = None) -> str:
     return head
 
 
-def build_e0core_student(
+def build_policy(
     *,
     device: str = "cuda",
     use_vlm: bool = False,
@@ -536,15 +533,15 @@ def build_e0core_student(
     dit_model_type: str | None = None,
     proprio_dim: int | None = None,
 ) -> HeronE0:
-    """HeronE0 ACT student: production GR00T dims + K×41 proprio prefix + action_query.
+    """Build the policy backbone with a configurable action head and proprioceptive history.
 
-    - ``horizon`` / ``num_action_queries``: set by caller (BoneSEED distill → 1).
+    - ``horizon`` / ``num_action_queries``: number of predicted steps.
     - ``history_len``: proprio prefix K ∈ {1, 10}; default from
-      ``distill_obs_hist_len()`` (env ``HERON_E0_DISTILL_OBS_HIST``, default K=1).
+      ``observation_history_length()`` (env ``HERON_E0_DISTILL_OBS_HIST``, default K=1).
     - ``adaln_mode``: ``offset_vlm_age`` | ``offset_only`` | ``none``
       (legacy ``vlm_age`` rejected). Override via ``HERON_E0_ADALN_MODE`` / yaml.
     - ``use_lang_latent_cache``: no VLM tower; ``text_dim=2048`` + ``interleave_vlm``
-      (caller feeds cached ctx). Preferred for BoneSEED full train.
+      (caller feeds cached ctx).
     - ``use_vlm``: live VLM tower; still default ``interleave_vlm`` (same as VLA yaml).
     - ``vlm_train_mode``: ``full`` | ``lora`` | ``freeze`` (default from
       ``HERON_E0_VLM_TRAIN_MODE`` / ``HERON_E0_VLM_LORA``). starVLA robot path = ``full``.
@@ -553,16 +550,14 @@ def build_e0core_student(
       pelvis+sonic69 with Kg=1, dim=69). Default follows legacy
       ``ENABLE_ROOT_GOAL_COND`` (3-D ARDY slots) when unset.
     - ``raw_action_dim``: override DiT action width (e.g. GR1=29). When set,
-      skips R2R dense-78 / unified-512 defaults; done head follows
-      ``enable_done_head`` (default False unless FM79).
+      bypasses the default layouts and disables the done head unless explicitly enabled.
     - ``dit_model_type``: ``DiT-B`` | ``DiT-L`` (starVLA RoboCasa = DiT-B).
       Also ``HERON_E0_DIT_MODEL_TYPE``.
-    - ``proprio_dim``: prefix width. Unset keeps ``student_frame_dim()``
-      (41/43/70/72/73). Set it for a different state, such as joint qpos 29.
+    - ``proprio_dim``: prefix width. HUMANO pads 46 state channels to 64.
     """
     import os
 
-    from e0core.online.student_obs import distill_obs_hist_len
+    from e0core.online.observation_history import observation_history_length
 
     mode = str(vlm_train_mode or "").strip().lower()
     if not mode:
@@ -580,7 +575,7 @@ def build_e0core_student(
     hist_len = (
         int(history_len)
         if history_len is not None
-        else int(distill_obs_hist_len())
+        else int(observation_history_length())
     )
     if hist_len not in (1, int(DEFAULT_HISTORY_LEN)):
         raise ValueError(
@@ -651,13 +646,11 @@ def build_e0core_student(
     cfg["num_root_goals"] = kg
     if root_goal_dim is not None:
         cfg["root_goal_dim"] = int(root_goal_dim)
-    want_mode = resolve_student_cross_attn_mode(use_vlm=bool(use_vlm))
+    want_mode = resolve_cross_attn_mode(use_vlm=bool(use_vlm))
     cfg["action_cross_attn_mode"] = want_mode
     # text_dim: placeholder; from_vlm_pretrained overwrites from tower hidden_size.
     cfg.setdefault("text_dim", int(cfg.get("text_dim", 2048)))
-    # Dense [z64|hand14] + shared done head for both ACT and FM when FM79 is on.
-    # Legacy ACT (flag off) still uses the 512-d unified layout.
-    # Explicit ``raw_action_dim`` (GR1 29-d) bypasses R2R 78 / unified 512.
+    # HUMANO passes an explicit width of 256, bypassing the dense and unified defaults.
     head = str(action_head).strip().lower()
     if head not in ("fm", "act"):
         raise ValueError(f"action_head must be act or fm, got {head!r}")
@@ -669,7 +662,7 @@ def build_e0core_student(
         else:
             cfg["enable_done_head"] = bool(enable_done_head)
     else:
-        _dense78 = head in ("fm", "act") and fm_action79_enabled()
+        _dense78 = head in ("fm", "act") and dense_actions_enabled()
         if _dense78:
             cfg["enable_done_head"] = True
         if enable_done_head is not None:
@@ -684,7 +677,7 @@ def build_e0core_student(
     if use_vlm:
         path = _resolve_vlm_path(vlm_model_path)
         if not str(device).startswith("cuda"):
-            raise RuntimeError(f"VLM student requires CUDA, got device={device!r}")
+            raise RuntimeError(f"VLM policy requires CUDA, got device={device!r}")
         # Attention runs in FP32 independently of the trunk dtype.
         _act_dtype_env = os.environ.get("HERON_E0_ACTION_DTYPE", "").strip().lower()
         if _act_dtype_env in ("bf16", "bfloat16", "attn_fp32", "attention_fp32", "attn32"):
@@ -745,7 +738,7 @@ def build_e0core_student(
     from e0core.models.groot_fm.cross_attention_dit import require_action_attention_fp32
 
     _attn_marked, _attn_procs = require_action_attention_fp32(
-        model.action_expert, where="build_e0core_student"
+        model.action_expert, where="build_policy"
     )
     if _attn_marked > 0:
         print(  # noqa: T201
@@ -771,7 +764,7 @@ def build_e0core_student(
 
     ae = model.action_expert
     print(  # noqa: T201
-        "[e0core_student] action_recur "
+        "[policy] action_recur "
         f"train=[{int(getattr(ae, 'recur_train_min', 1))},"
         f"{int(getattr(ae, 'recur_train_max', 1))}] "
         f"eval={int(getattr(ae, 'recur_eval_depth', 1))} "
@@ -783,7 +776,7 @@ def build_e0core_student(
 
     if model.vlm_tower is not None:
         print(  # noqa: T201
-            f"[e0core_student] vlm_attn={model.vlm_tower.attn_implementation} "
+            f"[policy] vlm_attn={model.vlm_tower.attn_implementation} "
             f"vlm_dtype={model.vlm_tower.torch_dtype}",
             flush=True,
         )
@@ -792,7 +785,7 @@ def build_e0core_student(
             model.vlm_tower.train()
             n_ft = sum(p.numel() for p in model.vlm_tower.parameters() if p.requires_grad)
             print(  # noqa: T201
-                f"[e0core_student] vlm_train_mode=full trainable={n_ft}",
+                f"[policy] vlm_train_mode=full trainable={n_ft}",
                 flush=True,
             )
         elif mode == "lora" or bool(getattr(model.vlm_tower, "lora_enabled", False)):
@@ -804,7 +797,7 @@ def build_e0core_student(
                 if p.requires_grad and "lora_" in n
             )
             print(  # noqa: T201
-                f"[e0core_student] vlm_train_mode=lora trainable_adapters={n_lora}",
+                f"[policy] vlm_train_mode=lora trainable_adapters={n_lora}",
                 flush=True,
             )
         else:
@@ -812,10 +805,10 @@ def build_e0core_student(
                 p.requires_grad_(False)
             model.vlm_tower.eval()
             print(  # noqa: T201
-                "[e0core_student] vlm_train_mode=freeze",
+                "[policy] vlm_train_mode=freeze",
                 flush=True,
             )
-    # Student-side reinit of final action Linear + done_head (std=0.02).
+    # Reinitialize the final action projection and done head (std=0.02).
     # FM DiT / AdaLN / ActionEncoder keep PyTorch defaults like starVLA GR00T;
     # future_tokens / position_embedding already N(0,0.02) in ActionFMDiT.__init__.
     with torch.no_grad():
@@ -830,12 +823,8 @@ def build_e0core_student(
     return model
 
 
-class HeronE0ChunkStudent(nn.Module):
-    """Chunk student: K×41 proprio prefix + action_query + lang → (z, q, smpl, hand).
-
-    Distill default: ``horizon=1`` + ``adaln_mode=offset_only`` (caller sets).
-    ``history_len`` is 1 (default) or 10 (full HIST when OBS_HIST on).
-    """
+class HeronE0Policy(nn.Module):
+    """Predict action chunks from proprioception and vision-language context."""
 
     def __init__(
         self,
@@ -845,7 +834,7 @@ class HeronE0ChunkStudent(nn.Module):
         *,
         require_lang_ctx: bool = False,
         goal_dropout_prob: float = GOAL_DROPOUT_PROB,
-        fm_action79: bool | None = None,
+        use_dense_actions: bool | None = None,
     ):
         super().__init__()
         self.e0core = e0core
@@ -854,15 +843,15 @@ class HeronE0ChunkStudent(nn.Module):
         self.require_lang_ctx = bool(require_lang_ctx)
         self.goal_dropout_prob = float(goal_dropout_prob)
         # R2R FM logical action [z64|Dex3-14] + shared DiT done_head.
-        self.fm_action79 = (
-            bool(fm_action79_enabled())
-            if fm_action79 is None
-            else bool(fm_action79)
+        self.use_dense_actions = (
+            bool(dense_actions_enabled())
+            if use_dense_actions is None
+            else bool(use_dense_actions)
         )
         self._last_done_logits: torch.Tensor | None = None
         self._last_vlm_batch: dict | None = None
         expert = e0core.action_expert
-        if self.fm_action79 and str(getattr(e0core, "action_head", "")) in ("fm", "act"):
+        if self.use_dense_actions and str(getattr(e0core, "action_head", "")) in ("fm", "act"):
             if not bool(getattr(expert, "enable_done_head", False)):
                 raise RuntimeError(
                     "dense z|hand requires enable_done_head (shared DiT done head)"
@@ -870,7 +859,7 @@ class HeronE0ChunkStudent(nn.Module):
             rad = int(getattr(expert, "raw_action_dim", -1))
             if rad != int(FM_ACTION_ZH_DIM):
                 raise RuntimeError(
-                    f"fm_action79 requires dense raw_action_dim={FM_ACTION_ZH_DIM}, "
+                    f"use_dense_actions requires dense raw_action_dim={FM_ACTION_ZH_DIM}, "
                     f"got {rad}"
                 )
         self.vlm_age_h = int(expert.vlm_age_h)
@@ -900,7 +889,7 @@ class HeronE0ChunkStudent(nn.Module):
         if is_fm:
             return
         if not getattr(expert, "use_learnable_action_query", False):
-            raise RuntimeError("HeronE0ChunkStudent requires use_learnable_action_query=True")
+            raise RuntimeError("HeronE0Policy requires use_learnable_action_query=True")
         aq = getattr(expert, "action_query", None)
         if aq is None or int(aq.shape[0]) != self.horizon:
             raise RuntimeError(
@@ -1574,7 +1563,7 @@ class HeronE0ChunkStudent(nn.Module):
                 q = a_zh.new_zeros(b, h, NUM_G1_BODY_QPOS)
                 smpl = a_zh.new_zeros(b, h, SEMANTIC_DIM)
                 out = (a_zh, q, smpl, hand)
-            elif int(noisy_z.shape[-1]) == FM_ACTION79_DIM:
+            elif int(noisy_z.shape[-1]) == ACTION_WITH_DONE_DIM:
                 raise RuntimeError(
                     "FM-79 (done-in-action) is removed; use z|hand 78 + done_head"
                 )
@@ -1667,12 +1656,12 @@ class HeronE0ChunkStudent(nn.Module):
         hand = pred[..., hs:he]
         if z.shape[-1] != SONIC_MOTION_TOKEN_DIM or q.shape[-1] != NUM_G1_BODY_QPOS:
             raise RuntimeError(
-                f"student slice dims z={z.shape[-1]} q={q.shape[-1]} "
+                f"policy slice dims z={z.shape[-1]} q={q.shape[-1]} "
                 f"(want {SONIC_MOTION_TOKEN_DIM}/{NUM_G1_BODY_QPOS})"
             )
         if hand.shape[-1] != he - hs:
             raise RuntimeError(
-                f"student hand slice dim={hand.shape[-1]} want={he - hs}"
+                f"policy hand slice dim={hand.shape[-1]} want={he - hs}"
             )
         return z, q, smpl, hand
 
@@ -1704,10 +1693,10 @@ class HeronE0ChunkStudent(nn.Module):
         device, dtype = prefix.device, prefix.dtype
         expert = self.e0core.action_expert
         dit_dim = int(getattr(expert, "raw_action_dim", D_UNIFIED))
-        if self.fm_action79 and dit_dim != FM_ACTION_ZH_DIM:
+        if self.use_dense_actions and dit_dim != FM_ACTION_ZH_DIM:
             raise RuntimeError(
-                f"fm_action79 requires dense DiT raw_action_dim={FM_ACTION_ZH_DIM}, "
-                f"got {dit_dim} (rebuild student; 512-sparse ckpts unsupported)"
+                f"use_dense_actions requires dense DiT raw_action_dim={FM_ACTION_ZH_DIM}, "
+                f"got {dit_dim} (rebuild policy; 512-sparse ckpts unsupported)"
             )
         if last == dit_dim:
             # Dense match (78 R2R / 29 GR1 / 512 unified).
@@ -1724,7 +1713,7 @@ class HeronE0ChunkStudent(nn.Module):
             else:
                 noisy_u = torch.zeros(b, h, D_UNIFIED, device=device, dtype=dtype)
                 noisy_u[..., zs:ze] = noisy_z.to(device=device, dtype=dtype)
-        elif last == FM_ACTION79_DIM:
+        elif last == ACTION_WITH_DONE_DIM:
             raise RuntimeError(
                 "FM-79 (done-in-action) removed; pass z|hand dim "
                 f"{FM_ACTION_ZH_DIM}"
@@ -1833,7 +1822,7 @@ class HeronE0ChunkStudent(nn.Module):
             adim = int(action_dim)
         elif prev_z is not None:
             adim = int(prev_z.shape[-1])
-        elif bool(self.fm_action79):
+        elif bool(self.use_dense_actions):
             adim = FM_ACTION_ZH_DIM
         elif dit_dim not in (D_UNIFIED, FM_ACTION_ZH_DIM, SONIC_MOTION_TOKEN_DIM):
             adim = dit_dim

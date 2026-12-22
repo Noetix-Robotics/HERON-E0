@@ -7,7 +7,7 @@ import numpy as np
 import pyarrow.parquet as pq
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from e0core.data.pretrain_ablation import EpisodeRec
+from e0core.data.data_sampling import EpisodeRec
 
 MIX=os.environ.get('HUMANO_MIX','humano_basic')
 from experiment import config,diagnostic

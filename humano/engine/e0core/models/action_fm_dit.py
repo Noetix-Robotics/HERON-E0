@@ -197,7 +197,7 @@ class ActionFMDiT(nn.Module):
 
     @property
     def output_proj(self) -> nn.Module:
-        """Final action Linear (student re-inits ``.weight`` / ``.bias``)."""
+        """Final linear projection from hidden states to actions."""
         return self.action_decoder.layer2
 
     def _init_adaln(

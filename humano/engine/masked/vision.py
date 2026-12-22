@@ -25,7 +25,7 @@ color=tuple(policy['color'])
 jitter=T.ColorJitter(*color)
 lambda_jitter=T.ColorJitter(*color[:3],0.)
 from aligned_rgb import transform
-from robust18 import draw_mode,RECIPE
+from training_recipe import draw_mode,RECIPE
 assert RECIPE==spec['input_recipe'] and RECIPE['vision_policy_sha256']==digest
 rgb=root/'augmented'/digest
 @lru_cache(6000)

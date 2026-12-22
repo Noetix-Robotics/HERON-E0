@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Local copy from starVLA flow_matching_head/cross_attention_dit.py.
+# Local changes include the policy wrapper for FP32 attention.
 # Extension: optional precomputed ``temb`` (for offset∥t AdaLN fusion).
 
 from __future__ import annotations
@@ -172,23 +173,23 @@ def require_action_attention_fp32(module: nn.Module, *, where: str = "") -> tupl
     return marked, procs
 
 
-def require_student_action_attention_fp32(
-    student: nn.Module, *, where: str = ""
+def require_policy_action_attention_fp32(
+    policy: nn.Module, *, where: str = ""
 ) -> tuple[int, int]:
-    """Unwrap Accelerate/DeepSpeed student and force action-head attn FP32."""
+    """Unwrap Accelerate/DeepSpeed policy and force action-head attn FP32."""
     try:
         from accelerate.utils import extract_model_from_parallel
 
-        bare = extract_model_from_parallel(student)
+        bare = extract_model_from_parallel(policy)
     except Exception:
-        bare = student
+        bare = policy
     if hasattr(bare, "e0core"):
         ae = bare.e0core.action_expert
     elif hasattr(bare, "action_expert"):
         ae = bare.action_expert
     else:
         loc = f" ({where})" if where else ""
-        raise RuntimeError(f"cannot locate action_expert on student{loc}: {type(bare)!r}")
+        raise RuntimeError(f"cannot locate action_expert on policy{loc}: {type(bare)!r}")
     return require_action_attention_fp32(ae, where=where)
 
 

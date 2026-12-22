@@ -166,7 +166,7 @@ class HeronE0(torch.nn.Module):
         return self.action_cross_attn_mode != "self_only"
 
     def uses_history_action_input(self) -> bool:
-        """Ablation path: symmetric history window + dit4dit_prefix_query encoder."""
+        """Encode a symmetric history window with dit4dit_prefix_query."""
         encoder = getattr(self.action_expert, "action_token_encoder", "linear")
         return str(encoder).strip().lower() == "dit4dit_prefix_query"
 

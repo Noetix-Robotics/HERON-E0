@@ -353,7 +353,7 @@ def contiguous_span(n_items: int, rank: int, world: int, batch: int) -> tuple[in
     return int(rank) * count, count
 
 
-def holdout_window_list(index: "AblationIndex") -> list[tuple[int, int]]:
+def holdout_window_list(index: "EpisodeIndex") -> list[tuple[int, int]]:
     windows: list[tuple[int, int]] = []
     for ep_i, rec in enumerate(index.holdout):
         windows.extend((ep_i, t0) for t0 in range(int(rec.n_windows)))
@@ -393,7 +393,7 @@ class EpisodeRec:
 
 
 @dataclass
-class AblationIndex:
+class EpisodeIndex:
     mix: str
     root: Path
     train: list[EpisodeRec] = field(default_factory=list)
@@ -473,7 +473,7 @@ class AblationIndex:
         }
 
 
-def index_from_payload(payload: dict[str, Any]) -> AblationIndex:
+def index_from_payload(payload: dict[str, Any]) -> EpisodeIndex:
     def _rec(row: dict[str, Any]) -> EpisodeRec:
         return EpisodeRec(
             dataset_id=str(row["dataset_id"]),
@@ -489,7 +489,7 @@ def index_from_payload(payload: dict[str, Any]) -> AblationIndex:
             holdout=bool(row["holdout"]),
         )
 
-    index = AblationIndex(mix=str(payload["mix"]), root=Path(payload["root"]))
+    index = EpisodeIndex(mix=str(payload["mix"]), root=Path(payload["root"]))
     index.train = [_rec(row) for row in payload["train"]]
     index.holdout = [_rec(row) for row in payload["holdout"]]
     index.skipped = list(payload.get("skipped") or [])
@@ -554,7 +554,7 @@ def load_index(
     mix: str,
     *,
     horizon: int = HORIZON,
-) -> AblationIndex:
+) -> EpisodeIndex:
     """Scan one mixture. Datasets without 29-d qpos or ``observation.images.head`` are skipped."""
     mix_name = str(mix).strip()
     if mix_name not in MIXES:
@@ -562,7 +562,7 @@ def load_index(
     base = Path(root) / mix_name
     catalog_path = base / "dataset_catalog.json"
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    index = AblationIndex(mix=mix_name, root=base)
+    index = EpisodeIndex(mix=mix_name, root=base)
     qpos_rows: list = []
     sonic_rows: list = []
     for entry in catalog.get("datasets") or []:
@@ -686,7 +686,7 @@ class U8FrameStore:
         return mm
 
 
-class AblationWindows:
+class ActionWindows:
     """Map-style windows.
 
     Train indexes follow starVLA ``sample_step``: hash ``(epoch, index, seed)``,
@@ -695,7 +695,7 @@ class AblationWindows:
 
     def __init__(
         self,
-        index: AblationIndex,
+        index: EpisodeIndex,
         *,
         epoch_size: int,
         seed: int,
@@ -921,12 +921,12 @@ class AblationWindows:
         # Rate-limited so a bad shard does not flood logs.
         if skips <= 8 or skips % 64 == 0 or attempt == 0:
             print(
-                f"[AblationWindows] skip missing/corrupt cache (n={skips}, try={attempt}): {err}",
+                f"[ActionWindows] skip missing/corrupt cache (n={skips}, try={attempt}): {err}",
                 flush=True,
             )
 
 
-def sample_holdout_windows(index: AblationIndex, n: int, seed: int = 7) -> list[tuple[int, int]]:
+def sample_holdout_windows(index: EpisodeIndex, n: int, seed: int = 7) -> list[tuple[int, int]]:
     """``(holdout list index, t0)`` pairs. Empty when the mix has no holdout."""
     if not index.holdout or int(n) <= 0:
         return []
@@ -940,7 +940,7 @@ def sample_holdout_windows(index: AblationIndex, n: int, seed: int = 7) -> list[
     return picks
 
 
-def keep_cached_episodes(index: AblationIndex, cache_root: Path) -> AblationIndex:
+def keep_cached_episodes(index: EpisodeIndex, cache_root: Path) -> EpisodeIndex:
     """Drop episodes whose head video has no processor-cache file."""
     from e0core.data.qwen_processor_cache import QwenProcessorFrameCache, cache_relpath
 
@@ -966,7 +966,7 @@ def keep_cached_episodes(index: AblationIndex, cache_root: Path) -> AblationInde
     return index
 
 
-def collate_ablation(samples: list[dict[str, Any]]) -> dict[str, Any]:
+def collate_windows(samples: list[dict[str, Any]]) -> dict[str, Any]:
     import torch
 
     qpos = torch.from_numpy(np.stack([s["qpos"] for s in samples])).unsqueeze(1)

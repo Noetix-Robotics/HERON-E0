@@ -40,7 +40,7 @@ def read_resume_metadata(path: str, weights_only: bool = False) -> dict:
     if weights_only:
         ckpt = torch.load(p, map_location="cpu", mmap=True, weights_only=True)
         if "student" not in ckpt or "step" not in ckpt:
-            raise ValueError("Expected a pretraining weights checkpoint with student and step")
+            raise ValueError("Expected a weights checkpoint with 'student' and 'step'")
         return {k: v for k, v in ckpt.items() if k != "student"} | {"mode": "weights_only"}
     marker = p / "complete.json"
     if not marker.is_file() or p.name.endswith(".incomplete"):

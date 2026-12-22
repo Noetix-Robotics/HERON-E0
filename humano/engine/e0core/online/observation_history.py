@@ -1,6 +1,9 @@
 import os
-DEFAULT_HISTORY_LEN=10
-def distill_obs_hist_len(*, enabled: bool | None = None) -> int:
+
+DEFAULT_HISTORY_LEN = 10
+
+
+def observation_history_length(*, enabled: bool | None = None) -> int:
     """Train-time proprio history length: 1 (default) or 10 when hist on.
 
     ``enabled=None`` reads ``HERON_E0_DISTILL_OBS_HIST`` (default off → K=1).

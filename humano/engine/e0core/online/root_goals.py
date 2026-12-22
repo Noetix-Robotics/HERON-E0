@@ -1,4 +1,4 @@
-"""Sparse future root goals for student conditioning (ARDY-aligned sampling).
+"""Sparse future root goals for policy conditioning (ARDY-aligned sampling).
 
 Disk → FK (same as teacher) → random in/out-of-horizon waypoints or short
 trajectory → ego XY + dt_norm slots. Not a supervised loss target.

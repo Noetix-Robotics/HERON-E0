@@ -18,16 +18,16 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
-from e0core.data.pretrain_ablation import (
+from e0core.data.data_sampling import (
     HORIZON,
     IMAGE_HW,
     MIXES,
     QPOS_DIM,
     ROOT_DEFAULT,
     SONIC_DIM,
-    AblationIndex,
-    AblationWindows,
-    collate_ablation,
+    ActionWindows,
+    EpisodeIndex,
+    collate_windows,
     denorm_torch,
     index_from_payload,
     load_index,
@@ -43,26 +43,26 @@ from e0core.data.structured_routes import (
     routes_enabled,
 )
 from e0core.models.action_fm_scheduler import ActionFlowMatching, ActionFMConfig
-from e0core.online.e0core_student import HeronE0ChunkStudent, build_e0core_student
+from e0core.models.policy import HeronE0Policy, build_policy
 from e0core.online.exec_time import ADALN_MODE_NONE, ADALN_MODE_OFFSET_ONLY, OFFSET_MAX
-from e0core.online.optim_starvla import (
-    STARVLA_ACTION_LR,
-    STARVLA_MIN_LR,
-    STARVLA_VLM_LR,
-    STARVLA_WARMUP_STEPS,
+from e0core.training.checkpointing import (
+    atomic_weights,
+    save_training_state,
+    seek_scheduler,
+)
+from e0core.training.optimizer import (
+    DEFAULT_ACTION_LR,
+    DEFAULT_MIN_LR,
+    DEFAULT_VLM_LR,
+    DEFAULT_WARMUP_STEPS,
     build_cosine_scheduler,
     resolve_adamw_betas,
     resolve_adamw_eps,
     resolve_min_lr,
     resolve_warmup_steps,
 )
-from e0core.online.pretrain_checkpointing import (
-    atomic_weights,
-    save_training_state,
-    seek_scheduler,
-)
 
-logger = logging.getLogger("e0core.pretrain_ablation_fm")
+logger = logging.getLogger(__name__)
 # Generic recipes are goal-free. The HUMANO entrypoint binds 5x54.
 FUTURE_GOAL_SLOTS = 0
 FUTURE_GOAL_DIM = 3
@@ -411,7 +411,7 @@ class GradSpikeGuard:
         self.updates += 1
 
 
-def _pre_step_grad_norm(accelerator: Any, student: torch.nn.Module) -> float | None:
+def _pre_step_grad_norm(accelerator: Any, policy: torch.nn.Module) -> float | None:
     """Global L2 grad norm after backward, before optimizer.step (ZeRO-2 safe)."""
     if _deepspeed_active(accelerator):
         engine = accelerator.deepspeed_engine_wrapped.engine
@@ -424,7 +424,7 @@ def _pre_step_grad_norm(accelerator: Any, student: torch.nn.Module) -> float | N
                 return None
         return None
     # Use the accelerator norm implementation before the configured clip.
-    return _as_float_grad_norm(accelerator.clip_grad_norm_(student.parameters(), 1e9))
+    return _as_float_grad_norm(accelerator.clip_grad_norm_(policy.parameters(), 1e9))
 
 
 def _deepspeed_active(accelerator: Any) -> bool:
@@ -458,22 +458,22 @@ def _cache_zero_backward_param_count() -> None:
     zero_stage.count_used_parameters_in_backward = cached
 
 
-def _assert_pretrain_rtc_off(student: HeronE0ChunkStudent) -> None:
+def _assert_rtc_disabled(policy: HeronE0Policy) -> None:
     """Disable chunking and verify that no RTC parameters were built."""
-    e0core = student.e0core
+    e0core = policy.e0core
     e0core.rtc_enabled = False
     e0core.rtc_max_delay = 0
     e0core.rtc_inference_delay = 0
     e0core.rtc_execution_horizon = 0
     e0core.rtc_schedule = "off"
-    rtc_params = [name for name, _ in student.named_parameters() if "rtc" in name.lower()]
+    rtc_params = [name for name, _ in policy.named_parameters() if "rtc" in name.lower()]
     if rtc_params:
         raise RuntimeError(f"pretrain built RTC parameters: {rtc_params[:8]}")
     if getattr(e0core.action_expert, "rtc_prefix_encoder", None) is not None:
         raise RuntimeError("pretrain action expert built rtc_prefix_encoder")
 
 
-def student_build_kwargs(
+def policy_build_kwargs(
     *,
     vlm_path: str = "",
     dit_model_type: str = "DiT-B",
@@ -519,7 +519,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--output-dir",
         type=str,
-        default=os.environ.get("HERON_E0_PRETRAIN_OUTPUT", "runs/pretrain_ablation_fm"),
+        default=os.environ.get("HERON_E0_PRETRAIN_OUTPUT", "runs/finetune"),
     )
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument(
@@ -568,12 +568,12 @@ def _parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _build_param_groups(student: HeronE0ChunkStudent) -> list[dict[str, Any]]:
-    act_lr = float(os.environ.get("HERON_E0_ACTION_LR", STARVLA_ACTION_LR) or STARVLA_ACTION_LR)
-    vlm_lr = float(os.environ.get("HERON_E0_VLM_FT_LR", STARVLA_VLM_LR) or STARVLA_VLM_LR)
+def _build_param_groups(policy: HeronE0Policy) -> list[dict[str, Any]]:
+    act_lr = float(os.environ.get("HERON_E0_ACTION_LR", DEFAULT_ACTION_LR) or DEFAULT_ACTION_LR)
+    vlm_lr = float(os.environ.get("HERON_E0_VLM_FT_LR", DEFAULT_VLM_LR) or DEFAULT_VLM_LR)
     act_params: list[torch.nn.Parameter] = []
     vlm_params: list[torch.nn.Parameter] = []
-    for name, param in student.named_parameters():
+    for name, param in policy.named_parameters():
         if not param.requires_grad:
             continue
         if "vlm_tower" in name or ".vlm." in name:
@@ -608,7 +608,7 @@ def _setup_logging(is_main: bool) -> None:
     )
 
 
-def _norm_tensors(index: AblationIndex, device: torch.device) -> dict[str, torch.Tensor]:
+def _norm_tensors(index: EpisodeIndex, device: torch.device) -> dict[str, torch.Tensor]:
     def _t(arr) -> torch.Tensor:
         return torch.as_tensor(arr, device=device, dtype=torch.float32)
 
@@ -673,7 +673,7 @@ def _supervised_mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 
 def _make_loader(
-    dataset: AblationWindows,
+    dataset: ActionWindows,
     batch_size: int,
     num_workers: int,
     *,
@@ -683,7 +683,7 @@ def _make_loader(
         dataset,
         batch_size=int(batch_size),
         shuffle=bool(shuffle),
-        collate_fn=collate_ablation,
+        collate_fn=collate_windows,
         num_workers=int(num_workers),
         pin_memory=True,
         persistent_workers=bool(num_workers > 0),
@@ -696,7 +696,7 @@ def _make_loader(
 
 @torch.no_grad()
 def _eval_batch(
-    student: HeronE0ChunkStudent,
+    policy: HeronE0Policy,
     fm: ActionFlowMatching,
     batch: dict[str, Any],
     stats: dict[str, torch.Tensor],
@@ -709,7 +709,7 @@ def _eval_batch(
     The MSE is on raw sonic, after undoing the train norm. Returns
     ``(loss_sum, mse_sum, count)`` so ranks can allreduce a mean.
     """
-    student.eval()
+    policy.eval()
     qpos = batch["qpos"].to(device=device, dtype=torch.float32)
     sonic = batch["sonic"].to(device=device, dtype=torch.float32)
     root_goals = batch.get("root_goals")
@@ -723,16 +723,16 @@ def _eval_batch(
     z_norm = _pad_action(z_norm)
     b, h = int(sonic.shape[0]), int(sonic.shape[1])
     if "vlm_inputs" in batch:
-        lang_ctx, lang_mask = student.encode_cached_inputs(batch["vlm_inputs"])
+        lang_ctx, lang_mask = policy.encode_cached_inputs(batch["vlm_inputs"])
     elif "pixel_values" in batch:
-        lang_ctx, lang_mask = student.encode_cached_vision(
+        lang_ctx, lang_mask = policy.encode_cached_vision(
             batch["pixel_values"].to(device=device, dtype=torch.float32),
             batch["image_grid_thw"].to(device=device),
             prompts,
         )
     else:
         ego = batch["ego"].to(device=device, dtype=torch.float32)
-        lang_ctx, lang_mask = student.encode_ego_vlm_images(ego, prompts)
+        lang_ctx, lang_mask = policy.encode_ego_vlm_images(ego, prompts)
     lang_ctx = lang_ctx.detach().clone()
     lang_mask = lang_mask.detach().clone()
     noise = torch.randn_like(z_norm)
@@ -742,10 +742,10 @@ def _eval_batch(
     target_v = fm.training_target(z_norm, noise)
     # Eval keeps routes off (full-like); offset_only therefore feeds zeros.
     offset_kw: dict[str, torch.Tensor] = {}
-    if str(student.adaln_mode) == ADALN_MODE_OFFSET_ONLY:
+    if str(policy.adaln_mode) == ADALN_MODE_OFFSET_ONLY:
         offset_kw["offset"] = torch.zeros(b, device=device, dtype=torch.long)
     with _cuda_amp_ctx():
-        pred_v = student(
+        pred_v = policy(
             q_norm,
             noisy_z=noisy,
             timestep=t_disc,
@@ -759,7 +759,7 @@ def _eval_batch(
 
     def predict_velocity(actions: torch.Tensor, timesteps: torch.Tensor) -> torch.Tensor:
         with _cuda_amp_ctx():
-            out = student(
+            out = policy(
                 q_norm,
                 noisy_z=actions,
                 timestep=timesteps,
@@ -788,7 +788,7 @@ def _eval_batch(
     return float(loss.item()) * b, float(mse.item()) * b, b
 
 
-def _apply_fm_config(student: HeronE0ChunkStudent) -> ActionFlowMatching:
+def _apply_fm_config(policy: HeronE0Policy) -> ActionFlowMatching:
     fm = ActionFlowMatching(
         ActionFMConfig(
             noise_beta_alpha=1.5,
@@ -799,7 +799,7 @@ def _apply_fm_config(student: HeronE0ChunkStudent) -> ActionFlowMatching:
             repeated_diffusion_steps=8,
         )
     )
-    student.e0core.action_fm = fm
+    policy.e0core.action_fm = fm
     return fm
 
 
@@ -830,10 +830,10 @@ def train(
         raise ValueError("HUMANO reproduction requires a frozen vision-language model")
     os.environ["HERON_E0_DIT_MODEL_TYPE"] = str(args.dit_model_type)
     os.environ.setdefault("HERON_E0_USE_GRADIENT_CHECKPOINTING", "0")
-    os.environ.setdefault("HERON_E0_NUM_WARMUP_STEPS", str(STARVLA_WARMUP_STEPS))
-    os.environ.setdefault("HERON_E0_MIN_LR", str(STARVLA_MIN_LR))
-    os.environ.setdefault("HERON_E0_ACTION_LR", str(STARVLA_ACTION_LR))
-    os.environ.setdefault("HERON_E0_VLM_FT_LR", str(STARVLA_VLM_LR))
+    os.environ.setdefault("HERON_E0_NUM_WARMUP_STEPS", str(DEFAULT_WARMUP_STEPS))
+    os.environ.setdefault("HERON_E0_MIN_LR", str(DEFAULT_MIN_LR))
+    os.environ.setdefault("HERON_E0_ACTION_LR", str(DEFAULT_ACTION_LR))
+    os.environ.setdefault("HERON_E0_VLM_FT_LR", str(DEFAULT_VLM_LR))
     if args.resume_state or args.resume_weights != os.environ["HUMANO_SOURCE"]:
         raise ValueError("HUMANO expects the configured base checkpoint and a fresh optimizer")
     if args.input_cache or args.processor_cache or args.u8_root:
@@ -846,7 +846,7 @@ def train(
     from accelerate.utils import DataLoaderConfiguration, set_seed
 
     global logger
-    logger = get_logger("e0core.pretrain_ablation_fm", log_level="INFO")
+    logger = get_logger(__name__, log_level="INFO")
 
     grad_accum = max(1, int(args.grad_accum))
     deepspeed_plugin = DeepSpeedPlugin()
@@ -899,9 +899,9 @@ def train(
         logger.info("data %s", json.dumps(index.summary()))
     accelerator.wait_for_everyone()
     index = index_from_payload(_read_json(cache_path))
-    from tr_vla_data import BasicIndex
+    from dataset import HumanoIndex
 
-    index = BasicIndex(**vars(index))
+    index = HumanoIndex(**vars(index))
 
     per_device_bs = int(args.batch_size)
     world = int(accelerator.num_processes)
@@ -935,9 +935,9 @@ def train(
         ).hexdigest(),
         "warmup_steps": resolve_warmup_steps(max_steps),
         "min_lr": resolve_min_lr(),
-        "action_lr": float(os.environ.get("HERON_E0_ACTION_LR", STARVLA_ACTION_LR)),
-        "vlm_lr": float(os.environ.get("HERON_E0_VLM_FT_LR", STARVLA_VLM_LR)),
-        "adaln_mode": student_build_kwargs(dit_model_type=str(args.dit_model_type))["adaln_mode"],
+        "action_lr": float(os.environ.get("HERON_E0_ACTION_LR", DEFAULT_ACTION_LR)),
+        "vlm_lr": float(os.environ.get("HERON_E0_VLM_FT_LR", DEFAULT_VLM_LR)),
+        "adaln_mode": policy_build_kwargs(dit_model_type=str(args.dit_model_type))["adaln_mode"],
         "origin": str(args.resume_weights),
     }
     if FUTURE_GOAL_SLOTS > 0:
@@ -947,7 +947,7 @@ def train(
         )
     image_hw = (int(args.image_size[0]), int(args.image_size[1]))
     use_routes = routes_enabled()
-    train_ds = AblationWindows(
+    train_ds = ActionWindows(
         index,
         epoch_size=usable,
         seed=42,
@@ -987,7 +987,7 @@ def train(
     holdout_picks = holdout_all[val_start : val_start + val_count]
     holdout_val_loader: DataLoader | None = None
     if holdout_picks and int(args.val_every) > 0:
-        val_ds = AblationWindows(
+        val_ds = ActionWindows(
             index,
             epoch_size=len(holdout_picks),
             seed=7,
@@ -1006,7 +1006,7 @@ def train(
         # A fixed train-split validation batch lets latent MSE distinguish
         # optimization progress from holdout generalization. Subset assigns
         # disjoint deterministic samples to ranks without distributed wrapping.
-        train_val_full = AblationWindows(
+        train_val_full = ActionWindows(
             index,
             epoch_size=len(holdout_all),
             seed=17,
@@ -1028,46 +1028,46 @@ def train(
         )
 
     device = accelerator.device
-    e0core = build_e0core_student(
+    e0core = build_policy(
         device=str(device),
-        **student_build_kwargs(vlm_path=args.vlm_path, dit_model_type=str(args.dit_model_type)),
+        **policy_build_kwargs(vlm_path=args.vlm_path, dit_model_type=str(args.dit_model_type)),
     )
-    student = HeronE0ChunkStudent(
+    policy = HeronE0Policy(
         e0core,
         horizon=HORIZON,
         history_len=1,
         require_lang_ctx=True,
         goal_dropout_prob=0.0,
-        fm_action79=False,
+        use_dense_actions=False,
     )
     if use_routes:
-        mode = str(student.adaln_mode)
+        mode = str(policy.adaln_mode)
         if mode == ADALN_MODE_OFFSET_ONLY:
-            if student.e0core.action_expert.offset_lift is None:
+            if policy.e0core.action_expert.offset_lift is None:
                 raise RuntimeError("offset_only requires action_expert.offset_lift")
         elif mode == ADALN_MODE_NONE:
-            if student.e0core.action_expert.offset_lift is not None:
+            if policy.e0core.action_expert.offset_lift is not None:
                 raise RuntimeError("adaln_mode=none with routes must not build offset_lift")
         else:
             raise RuntimeError(f"structured routes allow adaln_mode=offset_only|none, got {mode!r}")
     else:
-        if str(student.adaln_mode) != ADALN_MODE_NONE:
+        if str(policy.adaln_mode) != ADALN_MODE_NONE:
             raise RuntimeError(
-                f"adaln_mode must be none without routes, got {student.adaln_mode!r}"
+                f"adaln_mode must be none without routes, got {policy.adaln_mode!r}"
             )
-        if student.e0core.action_expert.offset_lift is not None:
+        if policy.e0core.action_expert.offset_lift is not None:
             raise RuntimeError("offset AdaLN was built; non-route pretrain keeps adaln_mode=none")
-    _assert_pretrain_rtc_off(student)
+    _assert_rtc_disabled(policy)
     from experiment import RECIPE, decay_start
 
     state_drop = body_state_dropout_prob()
     assert state_drop == RECIPE["state_dropout"]
-    student.e0core.configure_state_dropout(state_drop)
+    policy.e0core.configure_state_dropout(state_drop)
     _act_dtype = os.environ.get("HERON_E0_ACTION_DTYPE", "").strip().lower()
     from e0core.models.groot_fm.cross_attention_dit import require_action_attention_fp32
 
     _attn_marked, _attn_procs = require_action_attention_fp32(
-        student.e0core.action_expert, where="pre-prepare"
+        policy.e0core.action_expert, where="pre-prepare"
     )
     if _attn_marked <= 0 or _attn_procs <= 0:
         raise RuntimeError(
@@ -1076,24 +1076,24 @@ def train(
         )
     logger.info(
         "RTC off rtc_enabled=%s delay=%s horizon=%s state_dropout=%s adaln_mode=%s routes=%s "
-        "action_dtype=%s attn_fp32_blocks=%s attn_fp32_procs=%s student_torch_dtype=%s",
-        student.e0core.rtc_enabled,
-        student.e0core.rtc_inference_delay,
-        student.e0core.rtc_execution_horizon,
+        "action_dtype=%s attn_fp32_blocks=%s attn_fp32_procs=%s policy_dtype=%s",
+        policy.e0core.rtc_enabled,
+        policy.e0core.rtc_inference_delay,
+        policy.e0core.rtc_execution_horizon,
         state_drop,
-        student.adaln_mode,
+        policy.adaln_mode,
         use_routes,
         _act_dtype or "default",
         _attn_marked,
         _attn_procs,
-        student.e0core.torch_dtype,
+        policy.e0core.torch_dtype,
     )
-    fm = _apply_fm_config(student)
-    student.train()
+    fm = _apply_fm_config(policy)
+    policy.train()
 
-    from init_v2 import SHA, digest, initialize, vk
+    from model_init import SHA, digest, initialize, vk
 
-    audit = initialize(student, args.resume_weights, head_init, accelerator.is_main_process)
+    audit = initialize(policy, args.resume_weights, head_init, accelerator.is_main_process)
     audit["index_sha256"] = state_metadata["index_sha256"]
     audit["feature_manifest_sha256"] = manifest_sha
     audit["source"] = str(Path(args.resume_weights).resolve())
@@ -1110,12 +1110,12 @@ def train(
             and per_device_bs == cfg_run["per_device_batch_size"]
             and grad_accum == 1
         )
-    groups = _build_param_groups(student)
-    head = {id(x) for x in student.e0core.action_expert.parameters() if x.requires_grad}
-    vlm = {id(x) for x in student.e0core.vlm_tower.parameters() if x.requires_grad}
+    groups = _build_param_groups(policy)
+    head = {id(x) for x in policy.e0core.action_expert.parameters() if x.requires_grad}
+    vlm = {id(x) for x in policy.e0core.vlm_tower.parameters() if x.requires_grad}
     assert not vlm and head and len(groups) == 1
     assert {id(x) for x in groups[0]["params"]} == head
-    assert {id(x) for x in student.parameters() if x.requires_grad} == head
+    assert {id(x) for x in policy.parameters() if x.requires_grad} == head
     logger.info(
         "Verified optimizer groups %s",
         [(g["name"], g["lr"], sum(x.numel() for x in g["params"])) for g in groups],
@@ -1140,13 +1140,13 @@ def train(
         min_lr=resolve_min_lr(),
     )
     seek_scheduler(lr_sched, start_step)
-    student, optimizer, loader = accelerator.prepare(student, optimizer, loader)
+    policy, optimizer, loader = accelerator.prepare(policy, optimizer, loader)
     # Accelerate can replace attention processors during preparation.
     from e0core.models.groot_fm.cross_attention_dit import (
-        require_student_action_attention_fp32,
+        require_policy_action_attention_fp32,
     )
 
-    marked, procs = require_student_action_attention_fp32(student, where="post-prepare")
+    marked, procs = require_policy_action_attention_fp32(policy, where="post-prepare")
     if marked <= 0 or procs <= 0:
         raise RuntimeError(
             f"FM pretrain post-prepare attn FP32 missing: marked={marked} procs={procs}"
@@ -1188,8 +1188,8 @@ def train(
             "max_train_steps": max_steps,
             "num_warmup_steps": warmup_steps,
             "min_lr": resolve_min_lr(),
-            "action_lr": float(os.environ.get("HERON_E0_ACTION_LR", STARVLA_ACTION_LR)),
-            "vlm_lr": float(os.environ.get("HERON_E0_VLM_FT_LR", STARVLA_VLM_LR)),
+            "action_lr": float(os.environ.get("HERON_E0_ACTION_LR", DEFAULT_ACTION_LR)),
+            "vlm_lr": float(os.environ.get("HERON_E0_VLM_FT_LR", DEFAULT_VLM_LR)),
             "adamw_betas": list(adam_betas),
             "adamw_eps": float(adam_eps),
             "grad_clip": float(grad_clip_norm),
@@ -1201,7 +1201,7 @@ def train(
             "num_root_goals": FUTURE_GOAL_SLOTS,
             "root_goal_dim": FUTURE_GOAL_DIM,
             "horizon": HORIZON,
-            "adaln_mode": str(student.adaln_mode),
+            "adaln_mode": str(policy.adaln_mode),
             "rtc_train": False,
             "vlm_ce_scale": 0.0,
             "vlm_train_mode": os.environ.get("HERON_E0_VLM_TRAIN_MODE", "freeze"),
@@ -1355,7 +1355,7 @@ def train(
             ):
                 accelerator.wait_for_everyone()
                 # ZeRO2: every rank must participate in gather for get_state_dict.
-                state = accelerator.get_state_dict(student)
+                state = accelerator.get_state_dict(policy)
                 if accelerator.is_main_process:
                     if any(str(k).startswith("module.") for k in state):
                         state = {str(k).replace("module.", "", 1): v for k, v in state.items()}
@@ -1375,7 +1375,7 @@ def train(
                         "proprio_dim": BODY_STATE_DIM,
                         "qpos_dim": QPOS_DIM,
                         "horizon": HORIZON,
-                        "adaln_mode": str(accelerator.unwrap_model(student).adaln_mode),
+                        "adaln_mode": str(accelerator.unwrap_model(policy).adaln_mode),
                         "rtc_train": False,
                         "fm_convention": "groot_beta",
                         "action_head": "fm",
@@ -1405,7 +1405,7 @@ def train(
         q_norm, clean = _normalize(_pad_body_state(qpos), sonic, stats)
         clean = _pad_action(clean)
 
-        raw = accelerator.unwrap_model(student)
+        raw = accelerator.unwrap_model(policy)
         live_fm = raw.e0core.action_fm
         if live_fm is None:
             raise RuntimeError("action_fm missing")
@@ -1424,7 +1424,7 @@ def train(
         vision: dict[str, Any] = {"ego_prompts": prompts}
         if "lang_ctx" in batch:
             raise ValueError("HUMANO expects live VLM inputs")
-        previous_calls = getattr(raw, "_live_v2_calls", 0)
+        previous_calls = getattr(raw, "_live_vlm_calls", 0)
         with torch.no_grad(), _cuda_amp_ctx():
             vision["lang_ctx"], vision["lang_mask"] = raw.encode_cached_inputs(batch["vlm_inputs"])
         assert vision["lang_ctx"].shape[0] == qpos.shape[0] and not vision["lang_ctx"].requires_grad
@@ -1456,9 +1456,9 @@ def train(
 
         per_mse: list[float] | None = None
         skipped = False
-        with accelerator.accumulate(student):
+        with accelerator.accumulate(policy):
             with _cuda_amp_ctx():
-                pred_v = student(
+                pred_v = policy(
                     obs_r,
                     noisy_z=noisy,
                     timestep=t_disc,
@@ -1467,11 +1467,11 @@ def train(
                     offset=offset,
                     **vision,
                 )[0]
-                assert raw._live_v2_calls == previous_calls + 1
+                assert raw._live_vlm_calls == previous_calls + 1
                 if (step + 1) == 1 or (step + 1) % args.save_every == 0:
                     data = dict(
                         step=step + 1,
-                        live_vlm_calls=raw._live_v2_calls,
+                        live_vlm_calls=raw._live_vlm_calls,
                         feature_manifest=manifest_sha,
                         features=digest(vision["lang_ctx"]),
                         vlm_patch_sha=digest(raw.state_dict()[vk]),
@@ -1510,7 +1510,7 @@ def train(
                 accelerator.backward(loss)
 
             if accelerator.sync_gradients:
-                norm = _pre_step_grad_norm(accelerator, student)
+                norm = _pre_step_grad_norm(accelerator, policy)
                 skipped = norm is not None and grad_spike_guard.should_skip(norm)
                 # Keep NaN/Inf out of the rolling mean and JSON logs.
                 grad_norm_last = norm if norm is not None and math.isfinite(norm) else None
@@ -1540,7 +1540,7 @@ def train(
                 elif engine is not None:
                     engine.step()
                 else:
-                    accelerator.clip_grad_norm_(student.parameters(), grad_clip_norm)
+                    accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm)
                     optimizer.step()
                 if norm is not None:
                     grad_spike_guard.observe(norm, skipped=skipped)
@@ -1639,7 +1639,7 @@ def train(
             and int(args.val_every) > 0
             and step % int(args.val_every) == 0
         ):
-            raw_eval = accelerator.unwrap_model(student)
+            raw_eval = accelerator.unwrap_model(policy)
             if raw_eval.e0core.action_fm is None:
                 raise RuntimeError("action_fm missing")
 
@@ -1688,7 +1688,7 @@ def train(
                 dtype=torch.float32,
             )
             reduced = accelerator.reduce(reduced, reduction="sum")
-            student.train()
+            policy.train()
             if accelerator.is_main_process:
                 train_denom = max(float(reduced[2].item()), 1.0)
                 holdout_denom = max(float(reduced[5].item()), 1.0)
@@ -1729,7 +1729,7 @@ def train(
         ):
             # All ranks must participate in DeepSpeed gather before rank0 writes.
             accelerator.wait_for_everyone()
-            state = accelerator.get_state_dict(student)
+            state = accelerator.get_state_dict(policy)
             if any(str(k).startswith("module.") for k in state):
                 state = {str(k).replace("module.", "", 1): v for k, v in state.items()}
             if accelerator.is_main_process:
@@ -1737,7 +1737,7 @@ def train(
                 if not state:
                     state = {
                         k: v.detach().cpu()
-                        for k, v in accelerator.unwrap_model(student).state_dict().items()
+                        for k, v in accelerator.unwrap_model(policy).state_dict().items()
                     }
                 ckpt = {
                     "step": step,
@@ -1755,7 +1755,7 @@ def train(
                     "proprio_dim": BODY_STATE_DIM,
                     "qpos_dim": QPOS_DIM,
                     "horizon": HORIZON,
-                    "adaln_mode": str(accelerator.unwrap_model(student).adaln_mode),
+                    "adaln_mode": str(accelerator.unwrap_model(policy).adaln_mode),
                     "rtc_train": False,
                     "fm_convention": "groot_beta",
                     "action_head": "fm",

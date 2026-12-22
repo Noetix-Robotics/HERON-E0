@@ -9,7 +9,7 @@ import evaluate
 import numpy as np
 import pytest
 import torch
-from e0core.online.optim_starvla import build_cosine_scheduler
+from e0core.training.optimizer import build_cosine_scheduler
 from launch import SUITES
 
 ROOT = Path(__file__).resolve().parents[1] / "humano"
@@ -95,7 +95,7 @@ def test_recipes(suite, monkeypatch):
     sched = build_cosine_scheduler(
         opt, num_training_steps=cap, num_warmup_steps=1000, min_lr=cfg["min_lr"]
     )
-    from robust18 import expected_lr
+    from training_recipe import expected_lr
 
     for step in range(0, cap + 1, 10):
         expected = expected_lr(step, cap) if masked else 0.0002 * min(step / 1000, 1)
@@ -202,7 +202,7 @@ def test_frozen_assets(tmp_path):
 
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_norm_reaches_guard(invalid, monkeypatch):
-    from e0core.online.pretrain_ablation_fm import GradSpikeGuard, _as_float_grad_norm
+    from e0core.training.trainer import GradSpikeGuard, _as_float_grad_norm
 
     monkeypatch.delenv("HERON_E0_GRAD_SPIKE_SKIP", raising=False)
     assert not GradSpikeGuard.from_env().enabled
@@ -235,7 +235,7 @@ def test_loss_metrics_do_not_patch_file_io(monkeypatch, tmp_path):
     import sys
     from types import SimpleNamespace
 
-    from e0core.online import pretrain_ablation_fm as engine
+    from e0core.training import trainer as engine
 
     # Bind a minimal data layout without importing either video loader.
     layout = SimpleNamespace(
@@ -247,15 +247,15 @@ def test_loss_metrics_do_not_patch_file_io(monkeypatch, tmp_path):
         FUTURE_GOAL_SLOTS=5,
         FUTURE_GOAL_DIM=54,
         load_index=None,
-        TrVlaWindows=None,
-        collate_ablation=None,
+        HumanoWindows=None,
+        collate_windows=None,
     )
-    monkeypatch.setitem(sys.modules, "tr_vla_data", layout)
-    spec = importlib.util.spec_from_file_location("ft", ROOT / "engine/tr_vla_ft.py")
+    monkeypatch.setitem(sys.modules, "dataset", layout)
+    spec = importlib.util.spec_from_file_location("ft", ROOT / "engine/finetune.py")
     ft = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ft)
     # Isolate recipe registration from the other tests.
-    monkeypatch.setattr(ft, "recipe", SimpleNamespace(ACTION_DIM=256, BODY_STATE_DIM=64))
+    monkeypatch.setattr(ft, "trainer", SimpleNamespace(ACTION_DIM=256, BODY_STATE_DIM=64))
     original_open = Path.open
     recipe = ft.configure_recipe()
     assert Path.open is original_open

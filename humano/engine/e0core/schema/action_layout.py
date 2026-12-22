@@ -1,9 +1,7 @@
-"""R2R FM logical action ``[z64 | Dex3-14]`` (+ shared DiT done head).
+"""Action layouts for motion tokens, hand joints and optional completion targets.
 
-Dense DiT ``raw_action_dim=78`` (Psi0-aligned); no unified-512 sparse pack on the
-train/deploy FM path. Done is predicted by ``ActionFMDiT.done_head``.
-
-Legacy ``pack_*_to_unified`` helpers remain for migration / old-ckpt detection.
+HUMANO supervises 64 motion channels and 14 hand channels in a padded
+256-channel prediction. The legacy 79-channel layout also stores a done flag.
 """
 
 from __future__ import annotations
@@ -26,18 +24,15 @@ Z_DIM = int(SONIC_MOTION_TOKEN_DIM)  # 64
 DEX3_DIM = int(NUM_G1_GRIPPER_JOINTS)  # 14
 DONE_DIM = 1  # legacy FM-channel done only
 FM_ACTION_ZH_DIM = Z_DIM + DEX3_DIM  # 78
-FM_ACTION79_DIM = Z_DIM + DEX3_DIM + DONE_DIM  # 79 legacy
+ACTION_WITH_DONE_DIM = Z_DIM + DEX3_DIM + DONE_DIM  # 79 legacy
 
 _SL_Z = SLICES["sonic_motion_token_64"]
 _SL_G = SLICES["g1_gripper_joints_14"]
 _SL_D = SLICES["r2r_done_1"]
 
 
-def fm_action79_enabled() -> bool:
-    """Env ``HERON_E0_FM_ACTION79=1`` → z|hand FM + shared DiT done head.
-
-    Default off (legacy sonic-64 FM). Train entrypoints set ``HERON_E0_FM_ACTION79=1``.
-    """
+def dense_actions_enabled() -> bool:
+    """Read the legacy dense-action switch. HUMANO leaves it off."""
     return os.environ.get("HERON_E0_FM_ACTION79", "0").strip().lower() in (
         "1",
         "true",
@@ -55,12 +50,12 @@ def fm_action_zh_slices() -> dict[str, tuple[int, int]]:
     }
 
 
-def fm_action79_slices() -> dict[str, tuple[int, int]]:
+def action_with_done_slices() -> dict[str, tuple[int, int]]:
     """Legacy 79 layout (done in FM channel). Prefer ``fm_action_zh_slices``."""
     return {
         "z": (0, Z_DIM),
         "dex3": (Z_DIM, Z_DIM + DEX3_DIM),
-        "done": (Z_DIM + DEX3_DIM, FM_ACTION79_DIM),
+        "done": (Z_DIM + DEX3_DIM, ACTION_WITH_DONE_DIM),
         "unified_z": _SL_Z,
         "unified_dex3": _SL_G,
         "unified_done": _SL_D,
@@ -132,9 +127,9 @@ def pack_action79_to_unified(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Legacy ``[B,H,79]`` → unified (includes done slice)."""
-    if action79.ndim != 3 or int(action79.shape[-1]) != FM_ACTION79_DIM:
+    if action79.ndim != 3 or int(action79.shape[-1]) != ACTION_WITH_DONE_DIM:
         raise ValueError(
-            f"action79 expected [B,H,{FM_ACTION79_DIM}], got {tuple(action79.shape)}"
+            f"action79 expected [B,H,{ACTION_WITH_DONE_DIM}], got {tuple(action79.shape)}"
         )
     b, h, _ = action79.shape
     if out is None:
@@ -173,9 +168,9 @@ def split_action79(
     action79: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Legacy split ``[...,79]`` → z64, dex3_14, done1."""
-    if int(action79.shape[-1]) != FM_ACTION79_DIM:
+    if int(action79.shape[-1]) != ACTION_WITH_DONE_DIM:
         raise ValueError(
-            f"action79 last dim {action79.shape[-1]} != {FM_ACTION79_DIM}"
+            f"action79 last dim {action79.shape[-1]} != {ACTION_WITH_DONE_DIM}"
         )
     z = action79[..., :Z_DIM]
     hand = action79[..., Z_DIM : Z_DIM + DEX3_DIM]
@@ -232,9 +227,9 @@ def p_done_from_logits(
 
 def p_done_from_action79(action79: torch.Tensor, *, h0: int = 0) -> torch.Tensor:
     """Legacy: clamp FM done channel. Prefer ``p_done_from_logits``."""
-    if int(action79.shape[-1]) != FM_ACTION79_DIM:
+    if int(action79.shape[-1]) != ACTION_WITH_DONE_DIM:
         raise ValueError(
-            f"action79 last dim {action79.shape[-1]} != {FM_ACTION79_DIM}"
+            f"action79 last dim {action79.shape[-1]} != {ACTION_WITH_DONE_DIM}"
         )
     hi = int(h0)
     if action79.ndim == 2:
@@ -385,7 +380,7 @@ def done_vel_loss_weight() -> float:
 __all__ = [
     "DEX3_DIM",
     "DONE_DIM",
-    "FM_ACTION79_DIM",
+    "ACTION_WITH_DONE_DIM",
     "FM_ACTION_ZH_DIM",
     "Z_DIM",
     "accum_hand_stats",
@@ -394,8 +389,8 @@ __all__ = [
     "concat_action79",
     "concat_action_zh",
     "done_vel_loss_weight",
-    "fm_action79_enabled",
-    "fm_action79_slices",
+    "dense_actions_enabled",
+    "action_with_done_slices",
     "fm_action_zh_slices",
     "hand_loss_weight",
     "load_hand_stats",

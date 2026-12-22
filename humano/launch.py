@@ -158,7 +158,7 @@ def main():
     if nodes > 1:
         cmd += ["--main_process_ip", args.master_addr]
     cmd += [
-        str(ENGINE / "tr_vla_ft.py"),
+        str(ENGINE / "finetune.py"),
         "--data-root",
         str(data if args.suite == "joint" else data / args.suite),
         "--mix",

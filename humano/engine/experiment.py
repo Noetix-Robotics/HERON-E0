@@ -1,4 +1,4 @@
-"""Validated parameters shared by the historical data loaders and optimizer."""
+"""Validated parameters shared by the HUMANO data loaders and optimizer."""
 import json,os
 from pathlib import Path
 import numpy as np

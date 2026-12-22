@@ -20,7 +20,7 @@ def digest(x):
     return hashlib.sha256(x.detach().float().cpu().contiguous().numpy().tobytes()).hexdigest()
 
 
-def initialize(student, path, mode, main):
+def initialize(policy, path, mode, main):
     from safetensors.torch import load_file
 
     if mode not in ("pretrained", "fresh"):
@@ -35,7 +35,7 @@ def initialize(student, path, mode, main):
     vlm["lm_head.weight"] = vlm["model.language_model.embed_tokens.weight"]
     for tower in ("video_tower", "vlm_tower"):
         src.update({f"e0core.{tower}.vlm_model.{k}": v for k, v in vlm.items()})
-    target = student.state_dict()
+    target = policy.state_dict()
     if set(target) != set(src) | {goal} or goal in src:
         raise ValueError("Expected the goal projection to be the only new parameter")
     source_sha = digest(src[ak])
@@ -70,10 +70,10 @@ def initialize(student, path, mode, main):
             apply[k] = new
         # The base checkpoint has no goal projection.
         apply[goal] = target[goal]
-        student.load_state_dict(apply, strict=True)
+        policy.load_state_dict(apply, strict=True)
     else:
         apply = {k: v for k, v in src.items() if k not in head}
-        missing, extra = student.load_state_dict(apply, strict=False)
+        missing, extra = policy.load_state_dict(apply, strict=False)
         assert set(missing) == head and not extra and digest(target[ak]) == before
     vlm_sha = digest(target[vk])
     first64 = digest(target[ak][:, :64])

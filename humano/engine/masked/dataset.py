@@ -9,10 +9,11 @@ from pathlib import Path
 import numpy as np
 import torch
 import vision
-from all_frames import action_window
-from e0core.data.pretrain_ablation import AblationIndex, EpisodeRec, sample_train_step
+from action_window import action_window
+from e0core.data.data_sampling import EpisodeIndex, EpisodeRec, sample_train_step
 from fov_rgb import DESC, GRID, IMAGE_HW, PIXELS
 from raw_humano import MIX, ROOT_DEFAULT, build_index, read_arrays, state
+from strict_view import MANIFEST_SHA, coordinates
 from torch.utils.data import Dataset
 
 VLM_MODEL = Path(os.environ["HUMANO_SOURCE"]) / "vlm"
@@ -23,10 +24,12 @@ ACTION_SUP_DIM = 78
 HORIZON = 40
 
 
-class BasicIndex(AblationIndex):
+class HumanoIndex(EpisodeIndex):
     def summary(self):
         return {
             **super().summary(),
+            "training_view": "strict_v2r2",
+            "interval_sha256": MANIFEST_SHA,
             "horizon": 40,
             "qpos_dim": 46,
             "sonic_dim": 78,
@@ -42,10 +45,10 @@ class BasicIndex(AblationIndex):
 
 def load_index(data_root, mix, *, horizon=40):
     assert Path(data_root) == ROOT_DEFAULT and mix == MIX and horizon == 40
-    return build_index(BasicIndex(mix=MIX, root=ROOT_DEFAULT))
+    return build_index(HumanoIndex(mix=MIX, root=ROOT_DEFAULT))
 
 
-class TrOnlineInputs:
+class HumanoInputs:
     """Encode the full camera view on the fixed Qwen grid."""
 
     def __init__(self, model: Path | str):
@@ -84,9 +87,9 @@ class TrOnlineInputs:
         language = {k: v for k, v in result.items() if k not in ("pixel_values", "image_grid_thw")}
         return language
 
-    def frame(self, index: AblationIndex, rec: EpisodeRec, frame: int, task: str):
+    def frame(self, index: EpisodeIndex, rec: EpisodeRec, frame: int, task: str, epoch: int, draw):
         path = rec.video_path()
-        rgb = vision.frame(path, int(frame))
+        rgb = vision.sample_frame(path, int(frame), epoch, draw)
         used = str(task).strip() or "完成操作任务。"
         language = self._text_inputs(used)
         visual = dict(self.processor.image_processor(images=[rgb], return_tensors="pt", **PIXELS))
@@ -103,12 +106,12 @@ def episode_data(path):
     return read_arrays(path)
 
 
-class TrVlaWindows(Dataset):
-    """API-compatible with AblationWindows for pretrain_ablation_fm.train()."""
+class HumanoWindows(Dataset):
+    """Sample 40-step action windows with aligned masked frames."""
 
     def __init__(
         self,
-        index: AblationIndex,
+        index: EpisodeIndex,
         *,
         epoch_size: int,
         seed: int,
@@ -130,7 +133,7 @@ class TrVlaWindows(Dataset):
         self.image_hw = IMAGE_HW
         if (int(image_hw[0]), int(image_hw[1])) != IMAGE_HW:
             print(
-                f"[tr_vla_data] overriding image_hw {tuple(image_hw)} -> {IMAGE_HW} (online RGB)",
+                f"[dataset] overriding image_hw {tuple(image_hw)} -> {IMAGE_HW} (online RGB)",
                 flush=True,
             )
         self.holdout_windows = list(holdout_windows or [])
@@ -145,7 +148,7 @@ class TrVlaWindows(Dataset):
             [rec.n_windows for rec in index.train],
             dtype=np.int64,
         )
-        self._inputs: TrOnlineInputs | None = None
+        self._inputs: HumanoInputs | None = None
         assert u8_root is processor_cache_root is input_cache_root is None
 
     def set_epoch(self, epoch: int) -> None:
@@ -166,7 +169,7 @@ class TrVlaWindows(Dataset):
         return state
 
     def _sample_train(self, idx: int, *, attempt: int = 0) -> tuple[EpisodeRec, int]:
-        # HARD RULE: pretrain/starVLA hash sampler only. NEVER locate_train sequential sweep.
+        # Each retry uses a distinct index in the same hash-based sampler.
         probe = int(idx) if attempt == 0 else int(idx) + attempt * 1_000_003
         episode, t0 = sample_train_step(
             self._window_lengths,
@@ -184,17 +187,24 @@ class TrVlaWindows(Dataset):
             )
             t0 = int(t0)
         else:
-            # HARD RULE: hash-random episode/frame (pretrain sample_train_step).
             rec, t0 = self._sample_train(int(idx), attempt=0)
 
         path = rec.data_path()
+        t0, source_frame = coordinates(path, t0)
         s, g, sonic, left, right = episode_data(path)
         q = state(s[t0], g[t0])
         z = action_window(sonic, left, right, t0, HORIZON)
         assert q.shape == (46,) and z.shape == (40, 78)
         if self._inputs is None:
-            self._inputs = TrOnlineInputs(self.vlm_model)
-        inputs, task, visual_valid = self._inputs.frame(self.index, rec, int(t0), rec.task)
+            self._inputs = HumanoInputs(self.vlm_model)
+        inputs, task, visual_valid = self._inputs.frame(
+            self.index,
+            rec,
+            int(source_frame),
+            rec.task,
+            self.epoch,
+            int(idx) if self.split != "holdout" else None,
+        )
         goal = np.zeros((FUTURE_GOAL_SLOTS, FUTURE_GOAL_DIM), dtype=np.float32)
         goal_mask = np.zeros((FUTURE_GOAL_SLOTS,), dtype=bool)
         return {
@@ -209,7 +219,7 @@ class TrVlaWindows(Dataset):
             "pad_id": self._inputs.pad_id,
             "dataset_id": rec.dataset_id,
             "episode_index": rec.episode_index,
-            "t0": int(t0),
+            "t0": int(source_frame),
             "train_slot": int(idx),
             "sample_index": int(idx),
         }
@@ -218,14 +228,9 @@ class TrVlaWindows(Dataset):
         return self[int(probe) % max(1, len(self))]
 
 
-# Alias expected by pretrain_all_fm-style configure
-EmbodimentWindows = TrVlaWindows
-AblationWindows = TrVlaWindows
-
-
-def collate_embodiment(samples: list[dict]):
+def collate_windows(samples: list[dict]):
+    from e0core.data.batching import ensure_microbatch_has_pixels
     from e0core.data.cached_qwen_inputs import collate_cached_inputs
-    from e0core.data.pretrain_embodiment import ensure_microbatch_has_pixels
 
     samples = ensure_microbatch_has_pixels(list(samples))
     qpos = torch.from_numpy(np.stack([s["qpos"] for s in samples])).unsqueeze(1)
@@ -250,6 +255,3 @@ def collate_embodiment(samples: list[dict]):
         ),
     }
     return batch
-
-
-collate_ablation = collate_embodiment
