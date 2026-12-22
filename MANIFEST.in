@@ -1,4 +1,4 @@
-include requirements.txt
+include requirements.txt README_zh-CN.md
 recursive-include humano *.py *.json *.yaml *.sh *.txt
 recursive-include docs *.md *.sha256
 recursive-include scripts *.py *.sh
