@@ -1,0 +1,7 @@
+include requirements.txt
+recursive-include humano *.py *.json *.yaml *.sh *.txt
+recursive-include docs *.md *.sha256
+recursive-include scripts *.py *.sh
+recursive-include tests *.py
+prune checkpoints
+prune outputs

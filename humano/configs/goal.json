@@ -1,0 +1,43 @@
+{
+  "mix": "humano_goal",
+  "max_train_steps": 30000,
+  "per_device_batch_size": 64,
+  "world_size": 8,
+  "gradient_accumulation_steps": 1,
+  "total_batch_size": 512,
+  "num_warmup_steps": 1000,
+  "action_lr": 0.0001,
+  "min_lr": 1e-05,
+  "weight_decay": 1e-05,
+  "adamw_betas": [
+    0.9,
+    0.95
+  ],
+  "adamw_eps": 1e-08,
+  "grad_clip": 0.5,
+  "epoch_steps": 805,
+  "save_every": 2500,
+  "state_dropout": 0.2,
+  "augmentation": "personalized",
+  "repeated_diffusion_steps": 8,
+  "num_inference_timesteps": 4,
+  "suite": "goal",
+  "checkpoint": 22500,
+  "masked": true,
+  "episodes": 500,
+  "windows": 412342,
+  "decay_start": 20000,
+  "workers": 6,
+  "input_recipe": {
+    "vision": "camblur19",
+    "vision_policy_sha256": "36ca9cdcf1b6a6a4aafc86be0985ac20f6a81dba36ccc4027583b03490df0470",
+    "state_dropout": 0.2,
+    "noise_std": 0.0,
+    "perspective_prob": 0.0,
+    "original_prob": 0.5,
+    "preserved": [
+      "G1WholebodyBallKickTeleop",
+      "G1WholebodyDollyPushTeleop"
+    ]
+  }
+}

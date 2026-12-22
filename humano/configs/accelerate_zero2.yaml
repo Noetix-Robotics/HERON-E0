@@ -1,0 +1,12 @@
+compute_environment: LOCAL_MACHINE
+debug: false
+deepspeed_config:
+  # Throughput profile (bucket 2e8 + overlap_comm).
+  # All-text microbatch hang is fixed in collate (ensure ≥1 pixel row).
+  deepspeed_config_file: ./ds_zero2_bf16_stable.json
+  deepspeed_multinode_launcher: standard
+  zero3_init_flag: false
+distributed_type: DEEPSPEED
+num_machines: 2
+num_processes: 16
+use_cpu: false
