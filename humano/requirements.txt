@@ -1,0 +1,9 @@
+# Install after PyTorch and the root requirements.
+deepspeed==0.19.5
+opencv-python-headless==5.0.0.93
+protobuf==7.35.1
+scipy==1.15.3
+zstandard==0.25.0
+omegaconf==2.3.1
+qwen-vl-utils==0.0.14
+h5py==3.16.0

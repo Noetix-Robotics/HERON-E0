@@ -1,0 +1,31 @@
+{
+  "mix": "humano_basic",
+  "max_train_steps": 20000,
+  "per_device_batch_size": 64,
+  "world_size": 8,
+  "gradient_accumulation_steps": 1,
+  "total_batch_size": 512,
+  "num_warmup_steps": 1000,
+  "action_lr": 0.0002,
+  "min_lr": 0.0002,
+  "weight_decay": 1e-05,
+  "adamw_betas": [
+    0.9,
+    0.95
+  ],
+  "adamw_eps": 1e-08,
+  "grad_clip": 0.5,
+  "epoch_steps": 425,
+  "save_every": 5000,
+  "state_dropout": 0.2,
+  "augmentation": "groot",
+  "repeated_diffusion_steps": 8,
+  "num_inference_timesteps": 4,
+  "suite": "basic",
+  "checkpoint": 20000,
+  "masked": false,
+  "episodes": 500,
+  "windows": 217863,
+  "decay_start": null,
+  "workers": 6
+}
