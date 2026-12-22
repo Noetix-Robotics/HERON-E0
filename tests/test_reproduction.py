@@ -271,3 +271,48 @@ def test_loss_metrics_do_not_patch_file_io(monkeypatch, tmp_path):
     assert a["step"] == 2 and a["loss_body"] == a["loss_sonic"] == 5
     assert a["loss_hand"] == a["loss_gripper"] == 20
     assert b["skip_update"] == 1 and b["loss_sonic"] == b["loss_gripper"] == 0
+
+
+def test_humano_checkpoint_keys(tmp_path):
+    from e0core.models.policy import (
+        HeronE0Policy,
+        action_head_state_dict,
+        load_action_head_state_dict,
+    )
+    from e0core.training.checkpointing import read_resume_metadata
+
+    core = torch.nn.Module()
+    core.action_head = "fm"
+    core.vlm_tower = core.video_tower = torch.nn.Linear(2, 2)
+    expert = core.action_expert = torch.nn.Linear(2, 2, bias=False)
+    expert.vlm_age_h = expert.offset_max = 0
+    expert.vlm_age_period = expert.proprio_window = 1
+    expert.proprio_dim = 64
+    expert.adaln_mode = "none"
+    policy = HeronE0Policy(core, horizon=40, use_dense_actions=False)
+
+    key = "e0core.action_expert.weight"
+    weights = {key: torch.eye(2)}
+    checkpoint = {"student": weights, "step": 2, "horizon": 40}
+    path = tmp_path / "ckpt_last.pt"
+    torch.save(checkpoint, path)
+    meta = read_resume_metadata(str(path), weights_only=True)
+    assert meta == {"step": 2, "horizon": 40, "mode": "weights_only"}
+    load_action_head_state_dict(policy, torch.load(path, map_location="cpu", weights_only=True))
+    torch.testing.assert_close(action_head_state_dict(policy), weights)
+
+
+def test_action_layout_round_trip():
+    from e0core.schema import action_layout as layout
+
+    actions = torch.arange(2 * 40 * 78, dtype=torch.float32).reshape(2, 40, 78)
+    packed = layout.pack_action_zh_to_unified(actions)
+    torch.testing.assert_close(layout.unpack_unified_to_action_zh(packed), actions)
+
+    done = torch.zeros(2, 40, 1)
+    done[:, -1] = 1
+    legacy = layout.concat_action79(actions[..., :64], actions[..., 64:], done)
+    packed = layout.pack_action79_to_unified(legacy)
+    restored = layout.unpack_unified_to_action79(packed)
+    torch.testing.assert_close(restored[..., :78], actions)
+    torch.testing.assert_close(restored[..., 78:], done)
