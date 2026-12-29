@@ -1,6 +1,20 @@
-# HERON-E0: Scaling Unified Skill Learning for Humanoid Loco-Manipulation
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/scalabot-light.png">
+    <img src="assets/scalabot-dark.png" alt="Scalabot" width="160">
+  </picture>
+</p>
 
-**Scalabot** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.44790) · [Technical Blog](https://scalabot.noetixrobotics.com/blog/heron-e0) · 🤗 Hugging Face (Coming soon)
+<h1 align="center">
+  HERON-E0<br>
+  <sub><sup>Scaling Unified Skill Learning for Humanoid Loco-Manipulation</sup></sub>
+</h1>
+
+<p align="center">
+  <a href="https://arxiv.org/abs/2612.44790"><img src="assets/report.svg" alt="Technical Report on arXiv"></a>
+  <a href="https://scalabot.noetixrobotics.com/blog/heron-e0"><img src="assets/blog.svg" alt="Technical Blog on Scalabot"></a>
+  <img src="assets/huggingface.svg" alt="Hugging Face – Coming soon">
+</p>
 
 <p align="center">
   <img src="assets/teaser.png" alt="HERON-E0: unified motion pretraining, spatial interaction grounding, and cross-embodiment skill transfer" width="100%">
