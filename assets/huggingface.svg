@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="204" height="24" viewBox="0 0 204 24" role="img" aria-label="Hugging Face: Coming soon">
+  <title>Hugging Face: Coming soon</title>
+  <defs>
+    <linearGradient id="huggingface-shine" x2="0%" y2="100%">
+      <stop stop-color="#fff" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".035"/>
+    </linearGradient>
+    <clipPath id="huggingface-shape"><rect width="204" height="24" rx="4"/></clipPath>
+  </defs>
+  <g clip-path="url(#huggingface-shape)">
+    <rect width="110" height="24" fill="#484d55"/>
+    <rect x="110" width="94" height="24" fill="#f7c53b"/>
+    <rect width="204" height="24" fill="url(#huggingface-shine)"/>
+  </g>
+  <g transform="translate(3 3) scale(.9)">
+    <circle cx="10" cy="9.5" r="8.2" fill="#ffd21f" stroke="#ffb20e" stroke-width=".7"/>
+    <g fill="#392d30">
+      <circle cx="6.9" cy="7.5" r=".95"/><circle cx="13.1" cy="7.5" r=".95"/>
+      <path d="M6.1 9.6q3.9 1.4 7.8 0c-.7 4.7-7.1 4.7-7.8 0"/>
+    </g>
+    <path fill="#f26c72" d="M8.1 12.5q1.9-1.6 3.8 0-1.9 1.3-3.8 0"/>
+    <path stroke="#ff926a" stroke-width="1.5" stroke-linecap="round" d="M4 9.6h1m10 0h1"/>
+    <g fill="#ffda3e" stroke="#b97c18" stroke-width=".6" stroke-linejoin="round">
+      <path d="M1.5 14.7q-2.2-2.3-.6-2.5L4 14l-1.4-2.3q-.1-1.2 1-.8l3 3.2.4-1.6q1-1 1.6.5c2.2 6.6-3.7 7-7.8 3q-.7-1.2.7-1.3Z"/>
+      <path transform="translate(20 0) scale(-1 1)" d="M1.5 14.7q-2.2-2.3-.6-2.5L4 14l-1.4-2.3q-.1-1.2 1-.8l3 3.2.4-1.6q1-1 1.6.5c2.2 6.6-3.7 7-7.8 3q-.7-1.2.7-1.3Z"/>
+    </g>
+  </g>
+  <g font-family="DejaVu Sans,Verdana,Arial,sans-serif" font-size="12" text-anchor="middle">
+    <text x="65.5" y="16.25" fill="#fff">Hugging Face</text>
+    <text x="157" y="16.25" fill="#29261a">Coming soon</text>
+  </g>
+</svg>

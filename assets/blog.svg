@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="24" viewBox="0 0 180 24" role="img" aria-label="Technical Blog: Scalabot">
+  <title>Technical Blog: Scalabot</title>
+  <defs>
+    <linearGradient id="blog-shine" x2="0%" y2="100%">
+      <stop stop-color="#fff" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".035"/>
+    </linearGradient>
+    <clipPath id="blog-shape"><rect width="180" height="24" rx="4"/></clipPath>
+  </defs>
+  <g clip-path="url(#blog-shape)">
+    <rect width="113" height="24" fill="#484d55"/>
+    <rect x="113" width="67" height="24" fill="#4455b8"/>
+    <rect width="180" height="24" fill="url(#blog-shine)"/>
+  </g>
+  <g transform="translate(5 4)" fill="none" stroke="#fff" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.3">
+    <path d="M1 2.5q3.5-1.2 7 1 3.5-2.2 7-1v10q-3.5-1.2-7 1-3.5-2.2-7-1Zm7 1v10"/>
+  </g>
+  <g font-family="DejaVu Sans,Verdana,Arial,sans-serif" font-size="12" text-anchor="middle">
+    <text x="66.5" y="16.25" fill="#fff">Technical Blog</text>
+    <text x="146.5" y="16.25" fill="#fff">Scalabot</text>
+  </g>
+</svg>
