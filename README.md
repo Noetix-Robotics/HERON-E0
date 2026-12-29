@@ -1,12 +1,8 @@
-<p align="center">
+<h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/scalabot-light.png">
-    <img src="assets/scalabot-dark.png" alt="Scalabot" width="160">
-  </picture>
-</p>
-
-<h1 align="center">
-  HERON-E0<br>
+    <img src="assets/scalabot-dark.png" alt="Scalabot" width="128">
+  </picture>&nbsp; HERON-E0<br>
   <sub><sup>Scaling Unified Skill Learning for Humanoid Loco-Manipulation</sup></sub>
 </h1>
 
